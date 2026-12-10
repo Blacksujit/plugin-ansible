@@ -207,7 +207,9 @@ public class AnsibleRunner extends AbstractExecScript implements RunnableTask<An
     private static final long DEFAULT_MAX_OUTPUTS_SIZE = 10 * 1024 * 1024L; // 10MB
     private static final long DEFAULT_MAX_LOG_LINES = 10_000L;
     private static final int LOG_BATCH_SIZE = 100;
-    private static final Set<String> LEGACY_ENV_KEYS = Set.of("envVars", "passwords", "sshKey", "extraVars", "extraVarsFiles", "vaultPassword");
+    private static final String VAULT_PASSWORD_FILE_NAME = "vault-password";
+    private static final String VAULT_PASSWORD_FILE_CONTAINER_PATH = "/runner/env/" + VAULT_PASSWORD_FILE_NAME;
+    private static final Set<String> LEGACY_ENV_KEYS = Set.of("envVars", "passwords", "sshKey", "extraVars", "extraVarsFiles", "vaultPassword", "vaultPasswordFile");
 
     @Schema(
         title = "Execution Environment container image",
@@ -421,7 +423,7 @@ public class AnsibleRunner extends AbstractExecScript implements RunnableTask<An
         if (rawEnv.keySet().stream().anyMatch(LEGACY_ENV_KEYS::contains)) {
             throw new IllegalArgumentException(
                 "AnsibleRunner: 'env' is now a map of container environment variables and the nested options were renamed 'runnerEnv'; "
-                    + "move envVars, passwords, sshKey, extraVars, extraVarsFiles and vaultPassword under 'runnerEnv'"
+                    + "move envVars, passwords, sshKey, extraVars, extraVarsFiles, vaultPassword and vaultPasswordFile under 'runnerEnv'"
             );
         }
     }
@@ -465,8 +467,10 @@ public class AnsibleRunner extends AbstractExecScript implements RunnableTask<An
             resolveInventory(runContext, workingDir, projectDir, inventoryDir);
 
             var rVaultPassword = renderVaultPassword(runContext);
+            var rVaultPasswordFile = renderVaultPasswordFile(runContext, rVaultPassword);
+            var rVaultPasswordFileContent = rVaultPasswordFile != null ? readVaultPasswordFile(runContext, rVaultPasswordFile) : null;
             var rPasswords = renderPasswords(runContext, rVaultPassword);
-            var mergedExtraVars = populateEnvDir(runContext, envDir, rPasswords, rVaultPassword != null);
+            var mergedExtraVars = populateEnvDir(runContext, envDir, rPasswords, rVaultPassword != null, rVaultPasswordFileContent);
 
             var ident = IdUtils.create();
             var rImage = runContext.render(this.containerImage).as(String.class).orElse(DEFAULT_CONTAINER_IMAGE);
@@ -501,6 +505,10 @@ public class AnsibleRunner extends AbstractExecScript implements RunnableTask<An
                     if (rSshKey != null && !rSshKey.isBlank()) {
                         secretMasker.add(rSshKey);
                     }
+                }
+                if (rVaultPasswordFileContent != null) {
+                    // a file holds the same secret as vaultPassword, so mask it too (this also covers `ansible-vault view` output)
+                    secretMasker.add(rVaultPasswordFileContent.strip());
                 }
                 if (rPasswords != null && !rPasswords.isEmpty()) {
                     for (var val : rPasswords.values()) {
@@ -1197,10 +1205,65 @@ public class AnsibleRunner extends AbstractExecScript implements RunnableTask<An
         return rVaultPassword;
     }
 
-    private Map<String, Object> populateEnvDir(RunContext runContext, Path envDir, Map<String, String> rPasswords, boolean askVaultPass) throws Exception {
+    private String renderVaultPasswordFile(RunContext runContext, String rVaultPassword) throws IllegalVariableEvaluationException {
+        if (this.runnerEnv == null || this.runnerEnv.getVaultPasswordFile() == null) {
+            return null;
+        }
+        if (rVaultPassword != null) {
+            throw new IllegalArgumentException(
+                "runnerEnv.vaultPassword and runnerEnv.vaultPasswordFile cannot be used together: both answer the default (unlabelled) Vault prompt. " +
+                    "Keep vaultPassword to inline the password, or vaultPasswordFile to read it from a file."
+            );
+        }
+        var rVaultPasswordFile = runContext.render(this.runnerEnv.getVaultPasswordFile()).as(String.class).orElse(null);
+        if (rVaultPasswordFile == null || rVaultPasswordFile.isBlank()) {
+            throw new IllegalArgumentException(
+                "runnerEnv.vaultPasswordFile rendered to an empty value. Check that the reference it holds exists and is not empty, or remove vaultPasswordFile."
+            );
+        }
+        return rVaultPasswordFile.trim();
+    }
+
+    private String readVaultPasswordFile(RunContext runContext, String fileRef) throws Exception {
+        String content;
+        try (var inputStream = resolveExtraVarsInputStream(runContext, fileRef)) {
+            content = new String(inputStream.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            throw new IllegalArgumentException(
+                "runnerEnv.vaultPasswordFile could not be read: '" + fileRef + "'. " +
+                    "Use a path relative to the task working directory, an nsfile:// namespace file, or a kestra:// internal storage URI.",
+                e
+            );
+        }
+        if (content.isBlank()) {
+            throw new IllegalArgumentException(
+                "runnerEnv.vaultPasswordFile resolved to an empty file: '" + fileRef + "'. Write the Vault password to the file, without surrounding blank lines."
+            );
+        }
+        if (content.startsWith("#!")) {
+            throw new IllegalArgumentException(
+                "runnerEnv.vaultPasswordFile resolved to a script: '" + fileRef + "' starts with '#!'. " +
+                    "Vault password scripts are not supported: the plugin copies the file as a plain password file and never makes it executable. " +
+                    "Store the Vault password itself in the file, or use runnerEnv.vaultPassword."
+            );
+        }
+        return content;
+    }
+
+    private Map<String, Object> populateEnvDir(
+        RunContext runContext,
+        Path envDir,
+        Map<String, String> rPasswords,
+        boolean askVaultPass,
+        String vaultPasswordFileContent
+    ) throws Exception {
         var cmdArgs = new ArrayList<String>();
         if (askVaultPass) {
             cmdArgs.add("--ask-vault-pass");
+        }
+        if (vaultPasswordFileContent != null) {
+            cmdArgs.add("--vault-password-file");
+            cmdArgs.add(VAULT_PASSWORD_FILE_CONTAINER_PATH);
         }
         if (Boolean.TRUE.equals(runContext.render(this.checkMode).as(Boolean.class).orElse(false))) {
             cmdArgs.add("--check");
@@ -1301,6 +1364,21 @@ public class AnsibleRunner extends AbstractExecScript implements RunnableTask<An
                 sshKeyPath.toFile().setReadable(true, true);
                 sshKeyPath.toFile().setWritable(true, true);
                 sshKeyPath.toFile().setExecutable(false, false);
+            }
+        }
+
+        // ansible-runner passes env/ through to the container and expects the file there, so the reference is
+        // resolved in the worker and the content written verbatim. Never mark it executable: `#!` scripts are rejected
+        // earlier because ansible would run them instead of reading a password.
+        if (vaultPasswordFileContent != null) {
+            var vaultPasswordFilePath = envDir.resolve(VAULT_PASSWORD_FILE_NAME);
+            Files.writeString(vaultPasswordFilePath, vaultPasswordFileContent, StandardCharsets.UTF_8);
+            try {
+                Files.setPosixFilePermissions(vaultPasswordFilePath, PosixFilePermissions.fromString("rw-------"));
+            } catch (UnsupportedOperationException ignored) {
+                vaultPasswordFilePath.toFile().setReadable(true, true);
+                vaultPasswordFilePath.toFile().setWritable(true, true);
+                vaultPasswordFilePath.toFile().setExecutable(false, false);
             }
         }
 

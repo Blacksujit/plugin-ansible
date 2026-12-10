@@ -62,4 +62,19 @@ public class RunnerEnv {
     @PluginProperty(group = "connection", secret = true)
     @ToString.Exclude
     private Property<String> vaultPassword;
+
+    @Schema(
+        title = "Ansible Vault password file",
+        description = """
+            Reference to a file holding the Vault password for the default (unlabelled) vault.
+            The reference uses the same forms as `extraVarsFiles`: a path relative to the task working directory,
+            an `nsfile://` namespace file, or a `kestra://` internal storage URI.
+            The file is copied verbatim to `/runner/env/vault-password` with 0600 permissions and passed through
+            `--vault-password-file`, so the password never appears on the command line; its content is masked in logs
+            and artifacts like `vaultPassword`.
+            Only a plain password file is supported: a file starting with `#!` is rejected because the plugin never
+            makes it executable. It cannot be combined with `vaultPassword`, as both answer the same prompt."""
+    )
+    @PluginProperty(group = "connection")
+    private Property<String> vaultPasswordFile;
 }
